@@ -48,12 +48,31 @@ async function api(
 	return res && typeof res === 'object' ? res : {};
 }
 
-async function readSecret(ctx: Hook): Promise<string> {
+// The webhook secret is kept in memory only, never in the workflow's saved data. A failed fetch is not retried
+// for 60 seconds, so unsigned junk sent to the webhook address cannot make this node call the API in a loop.
+const secrets = new Map<string, string>();
+const lastFailedFetch = new Map<string, number>();
+const seenEvents = new Map<string, number>();
+const SEEN_MAX = 1000;
+
+async function readSecret(ctx: Hook, cacheKey: string): Promise<string> {
 	const credentials = await ctx.getCredentials('vardicApi');
 	const entered = String(credentials.webhookSecret ?? '').trim();
 	if (entered) return entered;
-	const account = await api(ctx, 'GET', '/v1/account');
-	return String((account.data as IDataObject | undefined)?.webhookSecret ?? '');
+	const cached = secrets.get(cacheKey);
+	if (cached) return cached;
+	const failedAt = lastFailedFetch.get(cacheKey) ?? 0;
+	if (Date.now() - failedAt < 60_000) return '';
+	try {
+		const account = await api(ctx, 'GET', '/v1/account');
+		const secret = String((account.data as IDataObject | undefined)?.webhookSecret ?? '');
+		if (secret) secrets.set(cacheKey, secret);
+		else lastFailedFetch.set(cacheKey, Date.now());
+		return secret;
+	} catch {
+		lastFailedFetch.set(cacheKey, Date.now());
+		return '';
+	}
 }
 
 export class VardicTrigger implements INodeType {
@@ -186,7 +205,7 @@ export class VardicTrigger implements INodeType {
 		default: {
 			async checkExists(this: IHookFunctions): Promise<boolean> {
 				const data = this.getWorkflowStaticData('node');
-				if (this.getNodeParameter('setup') === 'existing') return Boolean(data.secret);
+				if (this.getNodeParameter('setup') === 'existing') return false;
 				if (!data.watchId) return false;
 				try {
 					const res = await api(this, 'GET', '/v1/watches');
@@ -200,7 +219,8 @@ export class VardicTrigger implements INodeType {
 
 			async create(this: IHookFunctions): Promise<boolean> {
 				const data = this.getWorkflowStaticData('node');
-				data.secret = await readSecret(this);
+				secrets.delete(`${this.getWorkflow().id}:${this.getNode().id}`);
+				lastFailedFetch.delete(`${this.getWorkflow().id}:${this.getNode().id}`);
 				if (this.getNodeParameter('setup') === 'existing') return true;
 
 				const body: IDataObject = { url: this.getNodeWebhookUrl('default') };
@@ -241,7 +261,7 @@ export class VardicTrigger implements INodeType {
 					}
 				}
 				delete data.watchId;
-				delete data.secret;
+				secrets.delete(`${this.getWorkflow().id}:${this.getNode().id}`);
 				return true;
 			},
 		},
@@ -255,22 +275,23 @@ export class VardicTrigger implements INodeType {
 			return { noWebhookResponse: true };
 		};
 
-		const data = this.getWorkflowStaticData('node');
-		let secret = String(data.secret ?? '');
-		if (!secret) {
-			try {
-				secret = await readSecret(this);
-				data.secret = secret;
-			} catch {
-				return reject();
-			}
-		}
-
+		// Nothing without a signature header gets as far as an API call or a body parse.
 		const header = req.headers['vardic-signature'];
+		if (typeof header !== 'string' || header === '') return reject();
+
+		const secret = await readSecret(this, `${this.getWorkflow().id}:${this.getNode().id}`);
 		const check = verifySignature(req.rawBody, header, secret);
 		if (!check.ok) return reject();
 
 		const body = (req.body ?? {}) as IDataObject;
+
+		// A signed event is accepted once: a replay of the same event id inside the five-minute window is dropped.
+		const eventId = String(body.id ?? '');
+		if (eventId) {
+			if (seenEvents.has(eventId)) return { webhookResponse: { ok: true, duplicate: true }, workflowData: undefined };
+			seenEvents.set(eventId, Date.now());
+			if (seenEvents.size > SEEN_MAX) seenEvents.delete(seenEvents.keys().next().value as string);
+		}
 		const type = String(body.type ?? req.headers['vardic-event'] ?? '');
 		const only = this.getNodeParameter('events', []) as string[];
 		if (only.length && !only.includes(type)) {
